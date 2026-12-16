@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.8
+
+- Publish accepted mode and setting changes immediately.
+- Reconcile pending changes in the background and avoid false failure notifications.
+- Serialize setting writes and suppress duplicate selections.
+- Keep authentication, API payloads and entity IDs unchanged.
+
+
 ## 0.6.4
 
 - Fix Home Assistant reauthentication so successful PerfectDraft sign-in updates
