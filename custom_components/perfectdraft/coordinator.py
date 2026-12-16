@@ -47,6 +47,10 @@ class PerfectDraftDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._hass = hass
         self.client = client
         self.beer_data = beer_data
+        self.command_lock = asyncio.Lock()
+        self._pending: dict[str, tuple[Any, float]] = {}
+        self._confirmation_task: asyncio.Task | None = None
+        self._closed = False
         interval = config_entry.options.get(
             CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
         )
@@ -58,6 +62,69 @@ class PerfectDraftDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             config_entry=config_entry,
         )
 
+    def command_accepted(self, updates: dict[str, Any]) -> None:
+        """Publish accepted settings immediately, then reconcile with cloud state."""
+        if self._closed:
+            return
+        deadline = asyncio.get_running_loop().time() + 30
+        self._pending.update({key: (value, deadline) for key, value in updates.items()})
+        self.async_set_updated_data(self._overlay_pending(self.data or {}, confirm=False))
+        if self._confirmation_task is None or self._confirmation_task.done():
+            self._confirmation_task = self._hass.async_create_task(self._confirm_commands())
+
+    def _overlay_pending(self, data: dict[str, Any], *, confirm: bool) -> dict[str, Any]:
+        """Keep pending values visible until confirmed or expired."""
+        data = dict(data)
+        now = asyncio.get_running_loop().time()
+        for key, (value, deadline) in list(self._pending.items()):
+            modern = key == "mode"
+            if modern:
+                settings = dict(data.get("_lager_settings") or {})
+                current = dict(settings.get("current") or {})
+            else:
+                current = dict(data.get("setting") or {})
+            if confirm and current.get(key) == value:
+                self._pending.pop(key, None)
+                _LOGGER.debug("Confirmed PerfectDraft setting %s", key)
+                continue
+            if confirm and now >= deadline:
+                self._pending.pop(key, None)
+                _LOGGER.warning("PerfectDraft setting %s accepted but not confirmed within 30 seconds", key)
+                continue
+            if modern:
+                if data.get("_lager_status") != "ready":
+                    continue
+                current[key] = value
+                settings["current"] = current
+                data["_lager_settings"] = settings
+            else:
+                current[key] = value
+                data["setting"] = current
+        return data
+
+    async def _confirm_commands(self) -> None:
+        """Refresh in the background without blocking the service call."""
+        try:
+            while self._pending and not self._closed:
+                await asyncio.sleep(2)
+                await self.async_refresh()
+                now = asyncio.get_running_loop().time()
+                # Failed coordinator refreshes do not reach the overlay method.
+                for key, (_, deadline) in list(self._pending.items()):
+                    if now >= deadline:
+                        self._pending.pop(key, None)
+                        _LOGGER.warning("PerfectDraft setting %s confirmation unavailable", key)
+        except asyncio.CancelledError:
+            raise
+
+    async def async_stop_confirmation(self) -> None:
+        """Stop background confirmation when the integration unloads."""
+        self._closed = True
+        if self._confirmation_task is not None:
+            self._confirmation_task.cancel()
+            await asyncio.gather(self._confirmation_task, return_exceptions=True)
+        self._pending.clear()
+
     def update_interval_from_options(self) -> None:
         """Re-read the polling interval from config entry options."""
         interval = self.config_entry.options.get(
@@ -67,6 +134,10 @@ class PerfectDraftDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         _LOGGER.debug("Polling interval updated to %s seconds", interval)
 
     async def _async_update_data(self) -> dict[str, Any]:
+        async with self.command_lock:
+            return await self._async_fetch_data()
+
+    async def _async_fetch_data(self) -> dict[str, Any]:
         machine_id = self.config_entry.data.get(CONF_MACHINE_ID)
 
         try:
@@ -120,7 +191,7 @@ class PerfectDraftDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         details["_active_keg"] = active_keg.get("kegActive") or {}
         details["_profile"] = profile
         details["_beer_data"] = self.beer_data.snapshot()
-        return details
+        return self._overlay_pending(details, confirm=True)
 
     def _schedule_shop_cache_update(
         self,
