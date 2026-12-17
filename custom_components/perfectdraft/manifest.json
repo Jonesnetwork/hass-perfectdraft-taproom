@@ -1,7 +1,7 @@
 {
   "domain": "perfectdraft",
   "name": "PerfectDraft Taproom",
-  "version": "0.6.8",
+  "version": "0.6.8.1",
   "documentation": "https://github.com/Jonesnetwork/hass-perfectdraft-taproom",
   "issue_tracker": "https://github.com/Jonesnetwork/hass-perfectdraft-taproom/issues",
   "codeowners": ["@Jonesnetwork", "@Hyperion5088"],
